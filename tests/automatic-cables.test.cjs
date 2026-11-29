@@ -1,6 +1,6 @@
 const {test}=require('node:test'),assert=require('node:assert/strict'),path=require('node:path')
 const load=require('./helpers/load-typescript.cjs')
-const {cableConflict,solveCableTree,buildAutomaticNetwork,applyAutomaticNetwork}=load(path.resolve(__dirname,'../lib/automatic-cables.ts'))
+const {cableConflict,solveContinuousPaths,buildAutomaticNetwork,applyAutomaticNetwork}=load(path.resolve(__dirname,'../lib/automatic-cables.ts'))
 const {emptyAssignmentProject}=load(path.resolve(__dirname,'../lib/manual-assignments.ts'))
 const {saveAssignmentProject,loadAssignmentProject}=load(path.resolve(__dirname,'../lib/project-storage.ts'))
 const node=(id,x,y)=>({id,coordinates:[x,y]})
@@ -19,9 +19,9 @@ test('constraint search finds connected alternative beyond shortest-conflict gre
  // Cheap diagonals conflict. A spanning alternative along the square boundary exists.
  const nodes=[node('a',0,0),node('b',1,1),node('c',0,1),node('d',1,0)]
  const candidates=[edge('a','b',[[0,0],[1,1]],1),edge('c','d',[[0,1],[1,0]],1),edge('a','c',[[0,0],[0,1]],2),edge('b','c',[[1,1],[0,1]],2),edge('a','d',[[0,0],[1,0]],2)]
- const result=solveCableTree(nodes,candidates)
+ const result=solveContinuousPaths(nodes,candidates)
  assert.equal(result.status,'optimal');assert.equal(result.edges.length,3)
- assert.equal(result.edges.reduce((s,e)=>s+e.meters,0),6)
+ assert.equal(result.edges.reduce((s,e)=>s+e.meters,0),5)
  for(let i=0;i<result.edges.length;i++)for(let j=0;j<i;j++)assert.equal(cableConflict(result.edges[i],result.edges[j]),false)
 })
 test('existing FDT roots every pole, ignores house; apply idempotent and save refresh complete',()=>{
@@ -56,7 +56,7 @@ test('corridor uses whole bend geometry, manual physical span reused once',()=>{
  assert.equal(applyAutomaticNetwork(straight,result).distributionLines,straight.distributionLines)
 })
 test('time limit is distinguished from proof of no solution',()=>{
- const result=solveCableTree([node('a',0,0),node('b',1,1),node('c',0,1),node('d',1,0)],[edge('a','b',[[0,0],[1,1]]),edge('c','d',[[0,1],[1,0]])],[],-1)
+ const result=solveContinuousPaths([node('a',0,0),node('b',1,1),node('c',0,1),node('d',1,0)],[edge('a','b',[[0,0],[1,1]]),edge('c','d',[[0,1],[1,0]])],[],-1)
  assert.equal(result.status,'timeout')
 })
 
@@ -64,7 +64,7 @@ test('search replaces crossing forward diagonals with two complete outward lines
  const points={a:[0,0],b:[1,1],c:[1,-1],d:[4,-1],e:[4,1]}
  const nodes=Object.entries(points).map(([id,[x,y]])=>node(id,x,y))
  const link=(a,b,m)=>edge(a,b,[points[a],points[b]],m)
- const result=solveCableTree(nodes,[link('a','b',1),link('a','c',1),link('b','d',1),link('c','e',1),link('b','e',3),link('c','d',3)])
+ const result=solveContinuousPaths(nodes,[link('a','b',1),link('a','c',1),link('b','d',1),link('c','e',1),link('b','e',3),link('c','d',3)])
  assert.equal(result.status,'optimal')
  assert.equal(result.edges.reduce((sum,e)=>sum+e.meters,0),8)
 })
@@ -75,20 +75,6 @@ test('manual loops cannot be silently deleted and other existing survey cables b
  assert.equal(result.status,'infeasible');assert.match(result.reason,/siklus/)
 })
 
-const {treeMetrics} = load(path.resolve(__dirname,'../lib/automatic-cables.ts'))
-const span = (a,b,manual=false) => ({...edge(a,b,[[0,0],[1,1]]),manual})
-test('physical pole degrees count Y, T and H, excluding bends and FDT outlets',()=>{
- const path = [span('f','a'),{...span('a','b'),coordinates:[[1,1],[2,2],[3,1]]},span('b','c')]
- assert.equal(treeMetrics('f',path).branchIds.length,0)
- for(const tip of [[1,-1],[1,0]]) {
-   assert.deepEqual(treeMetrics('f',[...path,{...span('b','x'),coordinates:[[0,0],tip]}]).branchIds,['b'])
- }
- const h=[...path,span('a','y'),span('b','x')]
- const metrics=treeMetrics('f',h)
- assert.deepEqual(metrics.branchIds,['a','b'])
- assert.equal(metrics.newBranches,2);assert.equal(metrics.maxDegree,3);assert.equal(metrics.outlets,1)
- assert.equal(treeMetrics('f',h.map(e=>({...e,manual:e.from!=='b'}))).newBranches,1)
-})
 test('both formerly balanced alternatives are infeasible when any fork is forbidden',()=>{
  const coords={f:[-1,0],a:[0,0],b:[1,0],d:[2,0],e:[-1,1],c:[0,1],g:[2,1],x:[1,-1]}
  const nodes=Object.entries(coords).map(([id,[x,y]])=>node(id,x,y))
@@ -97,24 +83,26 @@ test('both formerly balanced alternatives are infeasible when any fork is forbid
    link('e','c',10,true),link('c','g',10,true)]
  // The two manual chains require exactly one bridge, and x requires b-x.
  const candidates=[link('b','x',10),link('a','c',40),link('d','g',48)]
- for(const tolerance of [5,10]) {
-   const result=solveCableTree(nodes,candidates,fixed,1800,tolerance)
+ for(const budget of [500,1800]) {
+   const result=solveContinuousPaths(nodes,candidates,fixed,budget)
    assert.equal(result.status,'infeasible')
    assert.deepEqual(result.edges,[])
  }
 })
-test('cheapest Y is replaced by two complete lines and the result can be applied',()=>{
- const project={...emptyAssignmentProject(),features:[p('f','FDT',0,0),p('hub','Tiang',.001,0),p('b','Tiang',.001,.001),p('c','Tiang',.001,-.001)]}
- const preview=buildAutomaticNetwork(project,'f',['hub','b','c'],200)
- assert.equal(preview.designs.length,1)
- for(const option of preview.designs){
-   const saved=applyAutomaticNetwork(project,{...preview,network:option.network})
-   assert.deepEqual(saved.automaticNetworks,[option.network])
-   assert.equal(option.network.edges.length,3)
-   assert.ok(option.metrics.outlets<=2)
- }
- assert.equal(preview.designs[0].metrics.newBranches,0)
- assert.equal(preview.designs[0].metrics.outlets,2)
+test('one open path has priority even when two shorter paths are available',()=>{
+ const nodes=[node('f',0,0),node('a',1,0),node('b',0,1)]
+ const result=solveContinuousPaths(nodes,[edge('f','a',[[0,0],[1,0]],1),edge('f','b',[[0,0],[0,1]],1),edge('a','b',[[1,0],[0,1]],10)])
+ assert.equal(result.status,'optimal')
+ assert.equal(result.edges.filter(e=>e.from==='f').length,1)
+ assert.equal(result.edges.reduce((sum,e)=>sum+e.meters,0),11)
+ assert.ok(result.edges.every(e=>e.to!=='f'))
+})
+test('two routes start at the FDT only when one is impossible',()=>{
+ const nodes=[node('f',0,0),node('a',1,0),node('b',0,1)]
+ const result=solveContinuousPaths(nodes,[edge('f','a',[[0,0],[1,0]]),edge('f','b',[[0,0],[0,1]])])
+ assert.equal(result.status,'optimal')
+ assert.equal(result.edges.length,2)
+ assert.ok(result.edges.every(e=>e.from==='f'))
 })
 test('manual FDT outlets outside the target area reserve capacity in every design',()=>{
  const project=fixture()
@@ -125,19 +113,17 @@ test('manual FDT outlets outside the target area reserve capacity in every desig
  assert.equal(blocked.status,'infeasible')
  project.distributionLines.pop()
  const preview=buildAutomaticNetwork(project,'f',['b','c'],100)
- for(const design of preview.designs){
-   assert.equal(design.metrics.outlets,2)
-   assert.doesNotThrow(()=>applyAutomaticNetwork(project,{...preview,network:design.network}))
- }
+ assert.equal(preview.network.edges.filter(e=>e.from==='f').length,1)
+ assert.doesNotThrow(()=>applyAutomaticNetwork(project,preview))
 })
-
-test('an inward bend invalidates the corridor even with a farther destination',()=>{
+test('a bend back toward the FDT is allowed when the route stays open',()=>{
  const project=fixture()
  project.features.push({id:'hairpin',category:'Jalur kabel',dropSupport:true,geometry:{type:'LineString',
    coordinates:[[107,-6],[107.0002,-6.0001],[107.0001,-6]]}})
  const preview=buildAutomaticNetwork(project,'f',['b'],100)
- assert.equal(preview.status,'infeasible')
- assert.throws(()=>applyAutomaticNetwork(project,preview))
+ assert.equal(preview.status,'optimal')
+ assert.equal(preview.network.edges[0].coordinates.length,3)
+ assert.doesNotThrow(()=>applyAutomaticNetwork(project,preview))
 })
 test('manual return between poles reuses one physical span of the outward line',()=>{
  const project=fixture()
@@ -155,20 +141,19 @@ test('apply independently rejects a complete preview with a three-way pole',()=>
  assert.throws(()=>applyAutomaticNetwork(project,{...preview,network:{...preview.network,edges}}),/percabangan/)
 })
 
-test('a nearly tangential outward span uses the actual radial dip',()=>{
+test('an open path can move closer to the FDT',()=>{
  const points=[[0,0],[.001,0],[.000999,.001]]
  const nodes=points.map(([x,y],i)=>node(String(i),x,y))
- const result=solveCableTree(nodes,[edge('0','1',points.slice(0,2)),edge('1','2',points.slice(1))])
+ const result=solveContinuousPaths(nodes,[edge('0','1',points.slice(0,2)),edge('1','2',points.slice(1))])
  assert.equal(result.status,'optimal')
  assert.equal(result.edges.length,2)
 })
-test('three required ends report the proven line lower bound and mark only terminal poles',()=>{
+test('three required ends exceed the two available FDT outlets',()=>{
  const nodes=[node('f',0,0),node('a',.001,0),node('b',0,.001),node('c',-.001,0)]
  const spokes=nodes.slice(1).map(n=>edge('f',n.id,[nodes[0].coordinates,n.coordinates]))
- const result=solveCableTree(nodes,spokes)
+ const result=solveContinuousPaths(nodes,spokes)
  assert.equal(result.status,'infeasible')
- assert.match(result.reason,/minimal 3 line/)
- assert.deepEqual(result.terminalIds.sort(),['a','b','c'])
+ assert.match(result.reason,/kapasitas 2 keluaran/)
 })
 test('explicit retry can connect an isolated pole without changing the original project',()=>{
  const project=fixture()
@@ -179,4 +164,30 @@ test('explicit retry can connect an isolated pole without changing the original 
  assert.equal(retried.network.maxSpan,12)
  assert.equal(retried.network.edges.length,1)
  assert.equal((project.automaticNetworks??[]).length,0)
+})
+
+test('equal-length alternatives favor staying in the same corridor', () => {
+  const nodes = [node('f', 0, 0), node('a', 1, 0), node('b', 1, 1)]
+  const first = { ...edge('f', 'a', [[0, 0], [1, 0]]), corridorId: 'main' }
+  const switching = { ...edge('a', 'b', [[1, 0], [1, 1]]), id: 'a-switch', corridorId: 'side' }
+  const same = { ...switching, id: 'b-same', corridorId: 'main' }
+  const result = solveContinuousPaths(nodes, [first, switching, same])
+  assert.equal(result.status, 'optimal')
+  assert.deepEqual(result.edges.map(e => e.id), [first.id, same.id])
+})
+
+test('corridors connect through the intervening surveyed pole and reject an inaccessible target', () => {
+  const project = fixture()
+  project.features.push(p('isolated', 'Tiang', 107.0004, -6.0004))
+  const corridor = (id, coordinates) => ({ id, category: 'Jalur kabel', dropSupport: true, geometry: { type: 'LineString', coordinates } })
+  project.features.push(
+    corridor('main', [[107, -6], [107.0002, -6]]),
+    corridor('connector', [[107.0001, -6], [107.0001, -6.0001]]),
+  )
+  const result = buildAutomaticNetwork(project, 'f', ['b', 'c'], 100)
+  assert.equal(result.status, 'optimal')
+  assert.deepEqual(result.network.edges.map(e => [e.from, e.to, e.corridorId]), [['f', 'b', 'main'], ['b', 'c', 'connector']])
+  const blocked = buildAutomaticNetwork(project, 'f', ['b', 'c', 'isolated'], 100)
+  assert.equal(blocked.status, 'infeasible')
+  assert.deepEqual(blocked.isolated, ['isolated'])
 })

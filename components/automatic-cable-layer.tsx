@@ -1,17 +1,46 @@
 "use client"
+
+import { Fragment } from "react"
 import { CircleMarker, Polyline, Tooltip } from "react-leaflet"
 import type { AssignmentProject } from "@/lib/manual-assignments"
-import { networkStale, type AutoPreview } from "@/lib/automatic-cables"
+import { continuousPaths, networkStale, type AutoPreview } from "@/lib/automatic-cables"
 import { formatDropMeters } from "@/lib/drop-plan"
-export default function AutomaticCableLayer({project,preview}:{project:AssignmentProject;preview:AutoPreview|null}) {
- const networks=preview ? preview.network ? [preview.network] : [] : (project.automaticNetworks??[]).filter(n=>!networkStale(project,n))
- const branches = new Set(preview?.designs?.find(d=>d.network===preview.network)?.metrics.branchIds)
- return <>{networks.flatMap(n=>n.edges.filter(e=>!e.manual||preview?.network===n).map(e=><Polyline key={`${n.id}:${e.id}`} positions={e.coordinates.map(p=>[p[1],p[0]])} pathOptions={{color:preview?.network===n?"#0891b2":"#0f766e",weight:4,dashArray:preview?.network===n?"4 7":undefined}}><Tooltip sticky>{e.manual ? "Ruas manual digunakan kembali" : "Distribusi otomatis"} · {formatDropMeters(e.meters)} · {n.basis==="corridor"?"koridor terdata":"estimasi"}</Tooltip></Polyline>))}{preview?.network?.nodes.filter(node=>branches.has(node.id)).map(node=>
-   <CircleMarker key={`branch:${node.id}`} center={[node.coordinates[1],node.coordinates[0]]} radius={17}
-     pathOptions={{color:"#b45309",weight:4,fill:false}}><Tooltip>Tiang bercabang · {node.id}</Tooltip></CircleMarker>
- )}{preview?.terminalIds?.map(id=>{
-   const pole=project.features.find(f=>f.id===id)
-   return pole && <CircleMarker key={`terminal:${id}`} center={pole.coords} radius={16} pathOptions={{color:"#b45309",fill:false,weight:4,dashArray:"5 3"}}>
-     <Tooltip>Ujung wajib · {pole.name}</Tooltip></CircleMarker>
- })}{preview?.isolated.map(id=>{const f=project.features.find(f=>f.id===id);return f?<CircleMarker key={id} center={f.coords} radius={15} pathOptions={{color:"#dc2626",fill:false,weight:3}}><Tooltip>Tiang tidak terjangkau · {id}</Tooltip></CircleMarker>:null})}</>
+
+const pathColors = ["#0891b2", "#c026d3"]
+
+export default function AutomaticCableLayer({ project, preview }: { project: AssignmentProject; preview: AutoPreview | null }) {
+  const networks = preview
+    ? preview.network ? [preview.network] : []
+    : (project.automaticNetworks ?? []).filter(network => !networkStale(project, network))
+
+  return <>
+    {networks.map(network => {
+      const paths = continuousPaths(network.fdtId, network.edges)
+      // Older snapshots can store a tree with branches or unoriented edges.
+      const displayedPaths = !preview && paths.flat().length !== network.edges.length ? [network.edges] : paths
+      return displayedPaths.map((path, index) => {
+        const color = pathColors[index % pathColors.length]
+        const end = path.at(-1)!
+        const [lng, lat] = end.coordinates.at(-1)!
+        const label = `Jalur ${index + 1}`
+        return <Fragment key={`${network.id}:${path[0].id}`}>
+          {path.filter(edge => !edge.manual || !!preview).map(edge =>
+            <Polyline key={edge.id} positions={edge.coordinates.map(([x, y]) => [y, x])}
+              pathOptions={{ color, weight: 5, dashArray: preview ? index === 0 ? "8 5" : "3 5" : undefined }}>
+              <Tooltip sticky>{label} · {formatDropMeters(edge.meters)}{edge.manual && " · Ruas manual digunakan kembali"}</Tooltip>
+            </Polyline>
+          )}
+          {preview && <CircleMarker center={[lat, lng]} radius={18} pathOptions={{ color, fill: false, weight: 4 }}>
+            <Tooltip>Ujung {label} · {project.features.find(feature => feature.id === end.to)?.name ?? end.to}</Tooltip>
+          </CircleMarker>}
+        </Fragment>
+      })
+    })}
+    {preview?.isolated.map(id => {
+      const pole = project.features.find(feature => feature.id === id)
+      return pole && <CircleMarker key={id} center={pole.coords} radius={16} pathOptions={{ color: "#dc2626", fill: false, weight: 4 }}>
+        <Tooltip>Tiang tidak terjangkau · {pole.name}</Tooltip>
+      </CircleMarker>
+    })}
+  </>
 }

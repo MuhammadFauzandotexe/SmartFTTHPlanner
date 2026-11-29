@@ -2,10 +2,9 @@ import { bearing, distance, length, lineString } from "@turf/turf"
 import type { AssignmentProject } from "./manual-assignments"
 import { measureLine } from "./distribution-lines"
 export type CableNode = { id: string; coordinates: [number, number] }
-export type CableEdge = { id: string; from: string; to: string; coordinates: [number, number][]; meters: number; manual?: boolean }
+export type CableEdge = { id: string; from: string; to: string; coordinates: [number, number][]; meters: number; manual?: boolean; corridorId?: string }
 export type AutomaticNetwork = { id: string; fdtId: string; nodes: CableNode[]; poleIds: string[]; edges: CableEdge[]; basis: "corridor" | "estimate"; status: "optimal" | "valid-unproven"; maxSpan: number; constraintsSignature?: string }
-export type CableDesign = { labels: DesignLabel[]; network: AutomaticNetwork; metrics: TreeMetrics }
-export type AutoPreview = { suggestedMaxSpan?: number; terminalIds?: string[]; designs?: CableDesign[]; status: "optimal" | "valid-unproven" | "infeasible" | "timeout"; reason: string; isolated: string[]; network?: AutomaticNetwork; revision: number }
+export type AutoPreview = { suggestedMaxSpan?: number; status: "optimal" | "valid-unproven" | "infeasible" | "timeout"; reason: string; isolated: string[]; network?: AutomaticNetwork; revision: number }
 const key = (p: number[]) => JSON.stringify(p.slice(0, 2))
 const equal = (a: number[], b: number[]) => Math.abs(a[0] - b[0]) < 1e-10 && Math.abs(a[1] - b[1]) < 1e-10
 const cross = (a: number[], b: number[], c: number[]) => (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])
@@ -25,7 +24,7 @@ export function cableConflict(a: CableEdge, b: CableEdge): boolean {
   return false
 }
 function selfConflict(edge:CableEdge) {
-  for(let i=1;i<edge.coordinates.length;i++)for(let j=1;j<i-1;j++) {
+  for(let i=1;i<edge.coordinates.length;i++)for(let j=1;j<i;j++) {
     const a:CableEdge={...edge,from:`v${i-1}`,to:`v${i}`,coordinates:edge.coordinates.slice(i-1,i+1)}
     const b:CableEdge={...edge,from:`v${j-1}`,to:`v${j}`,coordinates:edge.coordinates.slice(j-1,j+1)}
     if(cableConflict(a,b))return true
@@ -36,173 +35,192 @@ function join(parent: number[], a: number, b: number) {
   const root=(x:number):number=>parent[x]===x?x:root(parent[x]); a=root(a); b=root(b)
   if(a===b)return false; parent[b]=a; return true
 }
-type DesignLabel = "Kabel terpendek" | "Seimbang" | "Cabang minimum"
-type TreeMetrics = {
-  meters: number
-  branchIds: string[]
-  newBranches: number
-  maxDegree: number
-  outlets: number
+export const FDT_OUTLET_CAPACITY = 2
+
+// Saved edges are directed from the root. Each path has a distinct first pole.
+export function continuousPaths(root: string, edges: CableEdge[]): CableEdge[][] {
+  const successor = new Map(edges.filter(edge => edge.from !== root).map(edge => [edge.from, edge]))
+  return edges.filter(edge => edge.from === root).map(first => {
+    const path = [first]
+    const visited = new Set([root, first.to])
+    let next = successor.get(first.to)
+    while (next && !visited.has(next.to)) {
+      visited.add(next.to)
+      path.push(next)
+      next = successor.get(next.to)
+    }
+    return path
+  })
 }
-type Tree = { edges: CableEdge[]; metrics: TreeMetrics }
-type TreeResult = {
-  tryLonger?: boolean
-  isolated?: string[]
-  terminalIds?: string[]
+
+function isSharpTurn(a: number[], b: number[], c: number[]): boolean {
+  const change = bearing(b, c) - bearing(a, b)
+  return Math.abs(((change + 540) % 360) - 180) >= 135
+}
+
+type ContinuousResult = {
   status: AutoPreview["status"]
   reason: string
   edges: CableEdge[]
-  designs?: (Tree & { labels: DesignLabel[] })[]
+  isolated?: string[]
 }
 
-// Input edges are unique physical spans. External degrees count manual spans
-// incident to a target but continuing outside the selected area.
-export function treeMetrics(root: string, edges: CableEdge[], external = new Map<string, number>()): TreeMetrics {
-  const degrees = new Map(external), manual = new Map(external)
-  let meters = 0
-  for (const edge of edges) {
-    meters += edge.meters
-    for (const id of [edge.from, edge.to]) {
-      degrees.set(id, (degrees.get(id) ?? 0) + 1)
-      if (edge.manual) manual.set(id, (manual.get(id) ?? 0) + 1)
+export function solveContinuousPaths(
+  nodes: CableNode[],
+  candidates: CableEdge[],
+  fixed: CableEdge[] = [],
+  budgetMs = 1800,
+  external = new Map<string, number>(),
+): ContinuousResult {
+  const deadline = Date.now() + budgetMs
+  const root = nodes[0].id
+  const poleCount = nodes.length - 1
+  const capacity = FDT_OUTLET_CAPACITY - (external.get(root) ?? 0)
+  const fail = (reason: string, status: ContinuousResult["status"] = "infeasible"): ContinuousResult => ({ status, reason, edges: [] })
+  const timeout = () => fail("Batas pencarian tercapai sebelum menemukan jalur lengkap.", "timeout")
+  if (Date.now() > deadline) return timeout()
+  if (!poleCount) return { status: "optimal", reason: "Tiang pemasangan sudah berada di titik FDT.", edges: [] }
+  if (capacity <= 0) return fail("Seluruh keluaran FDT sudah dipakai oleh kabel di luar cakupan.")
+
+  const index = new Map(nodes.map((node, i) => [node.id, i]))
+  const parent = nodes.map((_, i) => i)
+  const mandatory = new Map<string, Set<string>>()
+  for (const [i, edge] of fixed.entries()) {
+    if (!join(parent, index.get(edge.from)!, index.get(edge.to)!)) return fail("Kabel manual wajib membentuk siklus.")
+    if (selfConflict(edge) || fixed.slice(0, i).some(other => cableConflict(edge, other))) {
+      return fail("Kabel manual wajib saling menyilang atau bertumpuk.")
     }
-  }
-  const poles = [...degrees].filter(([id]) => id !== root)
-  const branchIds = poles.filter(([, degree]) => degree >= 3).map(([id]) => id)
-  return { meters, branchIds, newBranches: branchIds.filter(id => (manual.get(id) ?? 0) < 3).length,
-    maxDegree: Math.max(0, ...poles.map(([, degree]) => degree)), outlets: degrees.get(root) ?? 0 }
-}
-// Orient physical spans away from the FDT, regardless of survey drawing order.
-// Check the initial heading too: a chord can first approach the root even when
-// its far endpoint is farther away. Ignore sub-centimetre heading noise.
-function outwardSpan(root: CableNode, edge: CableEdge): CableEdge | null {
-  const points = edge.coordinates
-  const radius = (p: [number, number]) => distance(root.coordinates,p,{units:"meters"})
-  const first = radius(points[0]), last = radius(points[points.length-1])
-  if (first === last) return null
-  const oriented = first < last ? edge : {...edge,from:edge.to,to:edge.from,coordinates:[...points].reverse()}
-  let previous = Math.min(first,last)
-  for (let i=1;i<points.length;i++) {
-    const a=oriented.coordinates[i-1], b=oriented.coordinates[i], next=radius(b)
-    if (next < previous - 1e-6) return null
-    if (!equal(a,root.coordinates) && !equal(a,b)) {
-      const angle = (bearing(a,b) - bearing(a,root.coordinates)) * Math.PI / 180
-      // The inward component of the span is not the decrease in radius.
-      // At a near-tangent bend the closest point can be only millimetres
-      // nearer even when the projected span component is several metres.
-      if (Math.cos(angle)>0) {
-        const earthRadius=6371008.8
-        const nearestRadius=earthRadius*Math.asin(Math.abs(Math.sin(previous/earthRadius)*Math.sin(angle)))
-        if(previous-nearestRadius>0.01) return null
+    for (const id of [edge.from, edge.to]) {
+      if (!mandatory.has(id)) mandatory.set(id, new Set())
+      mandatory.get(id)!.add(edge.id)
+      const limit = id === root ? FDT_OUTLET_CAPACITY : 2
+      if (mandatory.get(id)!.size + (external.get(id) ?? 0) > limit) {
+        return fail("Kabel existing melampaui kapasitas FDT atau memaksa percabangan pada tiang.")
       }
     }
-    previous=next
   }
-  return oriented
+
+  const adjacency = new Map(nodes.map(node => [node.id, [] as CableEdge[]]))
+  const allEdges = [...fixed]
+  for (const edge of candidates) {
+    if (Date.now() > deadline) return timeout()
+    if (!selfConflict(edge) && !fixed.some(other => cableConflict(edge, other))) allEdges.push(edge)
+  }
+  const internalTurns = new Map<string, number>()
+  for (const edge of allEdges) {
+    internalTurns.set(edge.id, edge.coordinates.slice(2).filter((point, i) =>
+      isSharpTurn(edge.coordinates[i], edge.coordinates[i + 1], point),
+    ).length)
+    if ([edge.from, edge.to].some(id => id !== root && (external.get(id) ?? 0) >= 2)) continue
+    adjacency.get(edge.from)!.push(edge)
+    adjacency.get(edge.to)!.push({ ...edge, from: edge.to, to: edge.from, coordinates: [...edge.coordinates].reverse() })
+  }
+  const reachable = new Set([root])
+  const pending = [root]
+  for (let i = 0; i < pending.length; i++) {
+    for (const edge of adjacency.get(pending[i])!) {
+      if (reachable.has(edge.to)) continue
+      reachable.add(edge.to)
+      pending.push(edge.to)
+    }
+  }
+  const isolated = nodes.filter(node => !reachable.has(node.id)).map(node => node.id)
+  if (isolated.length) return { ...fail(`${isolated.length} tiang tidak memiliki akses valid dari FDT.`), isolated }
+
+  // A pole that has only one neighbor must be a terminal in any open path.
+  const forcedEnds = nodes.slice(1).filter(node =>
+    new Set(adjacency.get(node.id)!.map(edge => edge.to)).size === 1 || (external.get(node.id) ?? 0) === 1,
+  ).length
+  if (forcedEnds > capacity) {
+    return fail(`Diperlukan minimal ${forcedEnds} jalur untuk tiang ujung, melebihi kapasitas ${capacity} keluaran FDT.`)
+  }
+
+  const minCost = new Map<string, number>()
+  for (const [id, options] of adjacency) {
+    options.sort((a, b) => a.meters - b.meters || a.id.localeCompare(b.id))
+    minCost.set(id, options[0]?.meters ?? 0)
+  }
+
+  let states = 0
+  // Each completed trial proves infeasibility for that number of paths before
+  // the next trial starts. All trials share the same time and state budget.
+  for (let pathLimit = Math.max(1, forcedEnds); pathLimit <= Math.min(capacity, poleCount); pathLimit++) {
+    if (pathLimit < (mandatory.get(root)?.size ?? 0)) continue
+    let best: { edges: CableEdge[]; meters: number; changes: number; reversals: number } | undefined
+    let stopped = false
+    const usedPoles = new Set<string>()
+    const selected: CableEdge[] = []
+    const selectedIds = new Set<string>()
+    const hasMandatory = (id: string, outgoing?: CableEdge) =>
+      [...(mandatory.get(id) ?? [])].every(edgeId => selectedIds.has(edgeId) || outgoing?.id === edgeId)
+
+    function search(
+      current: string, paths: number, previousStart: string | null,
+      meters: number, lowerBound: number, changes: number, reversals: number,
+      incoming?: CableEdge,
+    ) {
+      if (++states > 60000 || Date.now() > deadline) { stopped = true; return }
+      if (best && meters + lowerBound > best.meters + 1e-8) return
+      if (usedPoles.size === poleCount) {
+        if (paths !== pathLimit || !hasMandatory(current) || !hasMandatory(root)) return
+        if (!best || meters < best.meters - 1e-8 ||
+            (Math.abs(meters - best.meters) <= 1e-8 &&
+              (changes < best.changes || (changes === best.changes && reversals < best.reversals)))) {
+          best = { edges: [...selected], meters, changes, reversals }
+        }
+        return
+      }
+
+      if (current === root || (external.get(current) ?? 0) === 0) {
+        for (const edge of adjacency.get(current)!) {
+          if (edge.to === root || usedPoles.has(edge.to) || (external.get(edge.to) ?? 0) >= 2) continue
+          // The order of the paths is immaterial. Enumerate each set once.
+          if (current === root && previousStart !== null && edge.to <= previousStart) continue
+          if (current !== root && !hasMandatory(current, edge)) continue
+          if (selected.some(other => cableConflict(edge, other))) continue
+          const corridorChange = incoming?.corridorId && edge.corridorId && incoming.corridorId !== edge.corridorId ? 1 : 0
+          const junctionTurn = incoming && isSharpTurn(incoming.coordinates.at(-2)!, edge.coordinates[0], edge.coordinates[1]) ? 1 : 0
+          const turns = (internalTurns.get(edge.id) ?? 0) + junctionTurn
+          usedPoles.add(edge.to)
+          selectedIds.add(edge.id)
+          selected.push(edge)
+          search(edge.to, paths, current === root ? edge.to : previousStart,
+            meters + edge.meters, lowerBound - minCost.get(edge.to)!, changes + corridorChange, reversals + turns, edge)
+          selected.pop()
+          selectedIds.delete(edge.id)
+          usedPoles.delete(edge.to)
+          if (stopped) return
+        }
+      }
+      // Close this path and start another at the FDT without adding a return span.
+      if (current !== root && paths < pathLimit && hasMandatory(current)) {
+        search(root, paths + 1, previousStart, meters, lowerBound, changes, reversals)
+      }
+    }
+
+    const bound = nodes.slice(1).reduce((sum, node) => sum + minCost.get(node.id)!, 0)
+    search(root, 1, null, 0, bound, 0, 0)
+    if (best) return {
+      status: stopped ? "valid-unproven" : "optimal",
+      reason: stopped
+        ? `Jumlah minimum ${pathLimit} jalur terbukti. Panjang terbaik ditemukan dalam batas pencarian.`
+        : `${pathLimit} jalur terbuka minimum dengan panjang terpendek pada graf kandidat.`,
+      edges: best.edges,
+    }
+    if (stopped) return timeout()
+  }
+  return fail(`Terbukti tidak ada rangkaian lengkap dalam kapasitas ${capacity} keluaran yang tersedia.`)
 }
 
-export function solveCableTree(nodes: CableNode[], candidates: CableEdge[], fixed: CableEdge[] = [], budgetMs=1800,
-  _tolerance=10, external=new Map<string, number>()): TreeResult {
-  const deadline=Date.now()+budgetMs, root=nodes[0]
-  const fail=(reason:string,status:TreeResult["status"]="infeasible"):TreeResult=>({status,reason,edges:[]})
-  const timeout=()=>fail("Pencarian berhenti sebelum menemukan jalur maju lengkap.","timeout")
-  if(Date.now()>deadline) return timeout()
-  const degree=new Map(external)
-  const selected:CableEdge[]=[]
-  const attached=new Set<string>()
-  const index=new Map(nodes.map((n,i)=>[n.id,i]))
-  const parent=nodes.map((_,i)=>i)
-  for(const edge of fixed) {
-    if(!join(parent,index.get(edge.from)!,index.get(edge.to)!)) return fail("Kabel manual membentuk siklus.")
-  }
-  function changeDegree(e:CableEdge,delta:number) {
-    for(const id of [e.from,e.to]) degree.set(id,(degree.get(id)??0)+delta)
-  }
-  function available(e:CableEdge) {
-    return (degree.get(e.from)??0)<2 && (degree.get(e.to)??0)<2 &&
-      !selected.some(other=>cableConflict(e,other))
-  }
-  for(const edge of fixed) {
-    const directed=outwardSpan(root,edge)
-    if(!directed || selfConflict(edge) || attached.has(directed.to) || !available(directed))
-      return fail("Ruas manual wajib membentuk percabangan, persilangan, atau berbalik ke arah FDT.")
-    selected.push(directed); attached.add(directed.to); changeDegree(directed,1)
-  }
-  if([...degree.values()].some(d=>d>2)) return fail("Sambungan existing sudah memiliki lebih dari dua ruas pada satu titik.")
-  const incoming=new Map(nodes.filter(n=>n.id!==root.id&&!attached.has(n.id)).map(n=>[n.id,[] as CableEdge[]]))
-  for(const candidate of candidates) {
-    if(Date.now()>deadline) return timeout()
-    const e=outwardSpan(root,candidate)
-    if(e && incoming.has(e.to) && !selfConflict(e) && available(e)) incoming.get(e.to)!.push(e)
-  }
-  // With strictly increasing endpoint radii, one incoming span per pole
-  // guarantees reachability from the only parentless node and excludes cycles.
-  const isolated=[...incoming].filter(([,options])=>!options.length).map(([id])=>id)
-  if(isolated.length) return {...fail(`${isolated.length} tiang tidak memiliki ruas masuk yang maju dari arah FDT. Periksa tiang bertanda merah.`),isolated,tryLonger:true}
-
-  // A line can end at only one pole. The outward DAG also gives a lower
-  // bound on the number of lines via minimum vertex-disjoint path cover.
-  const successors=new Map(nodes.slice(1).map(n=>[n.id,new Set<string>()]))
-  for(const e of selected) successors.get(e.from)?.add(e.to)
-  for(const options of incoming.values()) for(const e of options) successors.get(e.from)?.add(e.to)
-  const terminalIds=[...successors].filter(([,next])=>!next.size).map(([id])=>id)
-  const availableLines=2-(external.get(root.id)??0)
-  const matched=new Map<string,string>()
-  function augment(id:string,seen:Set<string>):boolean {
-    for(const next of successors.get(id)!) {
-      if(seen.has(next)) continue
-      seen.add(next)
-      const previous=matched.get(next)
-      if(previous===undefined || augment(previous,seen)) {matched.set(next,id);return true}
-    }
-    return false
-  }
-  for(const id of successors.keys()) {
-    if(Date.now()>deadline) return timeout()
-    augment(id,new Set())
-  }
-  const required=successors.size-matched.size
-  if(required>availableLines) {
-    const detail=terminalIds.length ? ` ${terminalIds.length} tiang yang hanya bisa menjadi ujung line ditandai jingga.` : ""
-    return {...fail(`Pada kandidat saat ini diperlukan minimal ${required} line maju. FDT menyediakan ${availableLines} keluaran untuk cakupan ini.${detail} Coba persempit cakupan tiang di peta.`),terminalIds,tryLonger:true}
-  }
-  const groups=[...incoming.values()].sort((a,b)=>a.length-b.length)
-  for(const group of groups) group.sort((a,b)=>a.meters-b.meters || a.id.localeCompare(b.id))
-  const lower=Array(groups.length+1).fill(0)
-  for(let i=groups.length-1;i>=0;i--) lower[i]=lower[i+1]+groups[i][0].meters
-  let best:CableEdge[]|undefined, cost=Infinity, bestMax=Infinity, visited=0, stopped=false
-  const minimumMax=nodes.length>3 ? 2 : 0
-  function search(i:number,meters:number) {
-    if(++visited>60000 || Date.now()>deadline) {stopped=true;return}
-    if(meters+lower[i]>cost+1e-8 || (bestMax===minimumMax && meters+lower[i]>=cost-1e-8)) return
-    if(i===groups.length) {
-      const max=treeMetrics(root.id,selected,external).maxDegree
-      if(meters<cost-1e-8 || max<bestMax) {best=[...selected];cost=meters;bestMax=max}
-      return
-    }
-    for(const e of groups[i]) {
-      if(!available(e)) continue
-      selected.push(e);changeDegree(e,1)
-      search(i+1,meters+e.meters)
-      selected.pop();changeDegree(e,-1)
-      if(stopped) return
-    }
-  }
-  search(0,selected.reduce((sum,e)=>sum+e.meters,0))
-  if(!best) return stopped ? timeout() : {...fail("Tidak ada kombinasi ruas maju yang dapat mencakup semua tiang sekaligus dengan batas dua line, kapasitas tiang, dan larangan persilangan. Coba persempit cakupan di peta."),tryLonger:true}
-  const design={edges:best,metrics:treeMetrics(root.id,best,external),labels:["Kabel terpendek","Seimbang","Cabang minimum"] as DesignLabel[]}
-  return {edges:best,designs:[design],status:stopped?"valid-unproven":"optimal",reason:stopped?"Terbaik ditemukan dalam batas pencarian.":"Optimal pada kandidat jalur maju."}
-}
 export function suggestedSpan(project:AssignmentProject) {
   const poles=project.features.filter(f=>f.category==="Tiang"&&f.geometry.type==="Point")
   const nearest=poles.map(p=>Math.min(...poles.filter(q=>q.id!==p.id).map(q=>distance([p.coords[1],p.coords[0]],[q.coords[1],q.coords[0]],{units:"meters"})).filter(d=>d>0.01))).filter(Number.isFinite).sort((a,b)=>a-b)
   return nearest.length?Math.max(1,Math.ceil(nearest[Math.floor(nearest.length/2)]*3)):150
 }
-export function buildAutomaticNetwork(project:AssignmentProject,fdtId:string,poleIds:string[],maxSpan:number,tolerance=10):AutoPreview {
+export function buildAutomaticNetwork(project:AssignmentProject,fdtId:string,poleIds:string[],maxSpan:number):AutoPreview {
   const fail=(reason:string,status:AutoPreview["status"]="infeasible",isolated:string[]=[]):AutoPreview=>({status,reason,isolated,revision:project.revision})
   const fdt=project.features.find(f=>f.id===fdtId&&f.category==="FDT"&&f.geometry.type==="Point")
   if(!fdt||!Number.isFinite(maxSpan)||maxSpan<=0)return fail("Pilih FDT existing dan batas jarak positif.")
-  if(!Number.isFinite(tolerance)||tolerance<0)return fail("Toleransi panjang harus nol atau positif.")
   const targets=project.features.filter(f=>poleIds.includes(f.id)&&f.category==="Tiang"&&f.geometry.type==="Point")
   if(!targets.length)return fail("Tidak ada tiang dalam cakupan.")
   const root: CableNode={id:fdtId,coordinates:[fdt.coords[1],fdt.coords[0]]}
@@ -233,7 +251,7 @@ export function buildAutomaticNetwork(project:AssignmentProject,fdtId:string,pol
         const a=feature.geometry.coordinates[i],b=feature.geometry.coordinates[i+1]
         const touches=nodes.filter(n=>on(n.coordinates,a,b)).sort((x,y)=>distance(a,x.coordinates)-distance(a,y.coordinates))
         const vertices=[a,...touches.map(n=>n.coordinates),b].filter((p,k,all)=>all.findIndex(q=>equal(p,q))===k)
-        for(const p of vertices) {const n=nodeAt(p);if(start&&!equal(points.at(-1)!,p))points.push([p[0],p[1]]);if(n){if(start&&start.id!==n.id)candidates.push(edge(start.id,n.id,points));start=n;points=[[p[0],p[1]]]}}
+        for(const p of vertices) {const n=nodeAt(p);if(start&&!equal(points.at(-1)!,p))points.push([p[0],p[1]]);if(n){if(start&&start.id!==n.id)candidates.push({...edge(start.id,n.id,points),corridorId:feature.id});start=n;points=[[p[0],p[1]]]}}
       }
     }
   } else for(let i=0;i<nodes.length;i++)for(let j=0;j<i;j++) {
@@ -244,12 +262,12 @@ export function buildAutomaticNetwork(project:AssignmentProject,fdtId:string,pol
   const usable=candidates.filter(e=>e.meters<=maxSpan && fitsGeometry(e))
   if(usable.length>1600)return fail("Lebih dari 1600 kandidat. Perkecil cakupan atau batas ruas untuk pencarian terukur.","timeout")
   function suggestSpan(result: AutoPreview) {
-    // Look for the next actual outward connection within a modest expansion.
+    // Look for the next actual connection within a modest expansion.
     // Straight candidates above maxSpan were deliberately not materialized.
     let next=Infinity
     const limit=Math.max(maxSpan+1,Math.ceil(maxSpan*1.5))
     function consider(e:CableEdge) {
-      if(e.meters>maxSpan && e.meters<=limit && e.meters<next && outwardSpan(root,e) && !selfConflict(e) && fitsGeometry(e)) next=e.meters
+      if(e.meters>maxSpan && e.meters<=limit && e.meters<next && !selfConflict(e) && fitsGeometry(e)) next=e.meters
     }
     if(corridors.length) candidates.forEach(consider)
     else for(let i=1;i<nodes.length;i++) for(let j=0;j<i;j++) {
@@ -267,16 +285,18 @@ export function buildAutomaticNetwork(project:AssignmentProject,fdtId:string,pol
   if(isolated.length)return suggestSpan(fail(`${isolated.length} tiang tidak terjangkau. Periksa koridor dan batas ruas ${maxSpan} m.`,"infeasible",isolated))
   if(fixed.some(f=>obstacles.some(o=>cableConflict(f,o))))return fail("Kabel manual dalam cakupan berkonflik dengan kabel existing di luar cakupan.")
   const external = externalDegrees(project,nodes,fdtId)
-  const solved=solveCableTree(nodes,usable,fixed,1800,tolerance,external)
-  if(!solved.designs || solved.status==="infeasible" || solved.status==="timeout"){
-    const result={...fail(solved.reason,solved.status,solved.isolated),terminalIds:solved.terminalIds}
-    return solved.tryLonger ? suggestSpan(result) : result
+  const solved = solveContinuousPaths(nodes, usable, fixed, 1800, external)
+  if (solved.status === "infeasible") return suggestSpan(fail(solved.reason, solved.status, solved.isolated))
+  if (solved.status === "timeout") return fail(solved.reason, solved.status)
+  const network: AutomaticNetwork = {
+    id: `auto:${fdtId}`, fdtId, nodes, poleIds: targets.map(pole => pole.id), edges: solved.edges,
+    basis: corridors.length ? "corridor" : "estimate",
+    status: solved.status, maxSpan, constraintsSignature: constraintSignature(project, fdtId),
   }
-  const shared = {id:`auto:${fdtId}`,fdtId,nodes,poleIds:targets.map(p=>p.id),basis:corridors.length?"corridor" as const:"estimate" as const,status:solved.status,maxSpan,constraintsSignature:constraintSignature(project,fdtId)}
-  const designs = solved.designs.map(({edges,metrics,labels})=>({network:{...shared,edges},metrics,labels}))
-  return {status:solved.status,reason:solved.reason,isolated:[],revision:project.revision,network:designs[0].network,designs}
+  return { status: solved.status, reason: solved.reason, isolated: [], revision: project.revision, network }
+
 }
-// Count incident physical spans already used outside the proposed tree. This
+// Count incident physical spans already used outside the proposed paths. This
 // also prevents forming a T where two FDT networks meet at a surveyed pole.
 function externalDegrees(project:AssignmentProject,nodes:CableNode[],fdtId:string) {
   const degrees=new Map<string,number>(), seen=new Set<string>()
@@ -326,15 +346,18 @@ export function applyAutomaticNetwork(project:AssignmentProject,preview:AutoPrev
     throw new Error("Jaringan belum menghubungkan seluruh tiang target ke FDT")
   }
   if(networkStale(project,network))throw new Error("Node berubah sejak preview")
-  const root=network.nodes.find(n=>n.id===fdt.id)!
-  const metrics=treeMetrics(root.id,network.edges,externalDegrees(project,network.nodes,fdt.id))
-  const children=new Set<string>()
-  for(const e of network.edges) {
-    const directed=outwardSpan(root,e)
-    if(!directed || children.has(directed.to)) throw new Error("Line kembali ke arah FDT.")
-    children.add(directed.to)
+  const external = externalDegrees(project, network.nodes, fdt.id)
+  const paths = continuousPaths(fdt.id, network.edges)
+  const degrees = new Map(external)
+  for (const e of network.edges) {
+    degrees.set(e.from, (degrees.get(e.from) ?? 0) + 1)
+    degrees.set(e.to, (degrees.get(e.to) ?? 0) + 1)
   }
-  if(metrics.outlets>2 || metrics.maxDegree>2) throw new Error("Distribusi harus berupa maksimal dua line tanpa percabangan.")
+  if (paths.flat().length !== network.edges.length ||
+      paths.length + (external.get(fdt.id) ?? 0) > FDT_OUTLET_CAPACITY ||
+      [...degrees].some(([id, degree]) => id !== fdt.id && degree > 2)) {
+    throw new Error("Jalur harus terbuka dari FDT, tanpa percabangan pada tiang, dan sesuai kapasitas keluaran.")
+  }
   return {...project,automaticNetworks:[...(project.automaticNetworks??[]).filter(n=>n.id!==preview.network!.id),preview.network],revision:project.revision+1}
 }
 export function parseAutomaticNetworks(value:unknown):AutomaticNetwork[] {
