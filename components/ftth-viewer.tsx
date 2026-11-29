@@ -13,6 +13,9 @@ import { approveFat, assignHouse, detachHouse, emptyAssignmentProject, manualAss
 import { loadAssignmentProject, saveAssignmentProject } from "@/lib/project-storage"
 import { mountingPole, placeFdt, projectFdts } from "@/lib/fdt-placement"
 import { validateCableTraversal, saveDistributionLine, type CableDraft } from "@/lib/distribution-lines"
+import AutomaticCableControls from "@/components/automatic-cable-controls"
+import { buildAutomaticNetwork, applyAutomaticNetwork, type AutoPreview } from "@/lib/automatic-cables"
+import { exportProjectKmz } from "@/lib/export-kmz"
 import DistributionLineEditor from "@/components/distribution-line-editor"
 import FdtPlacementControls from "@/components/fdt-placement-controls"
 import HouseAssignmentEditor from "@/components/house-assignment-editor"
@@ -36,6 +39,11 @@ const MapView = dynamic(() => import("@/components/map-view"), { ssr: false })
 
 const colors: Record<Category, string> = { Tiang: "#20a36a", Rumah: "#3b82f6", FAT: "#f59e0b", FDT: "#8b5cf6", "Jalur kabel": "#ef5b5b", "Belum dikategorikan": "#94a3b8" }
 export default function FtthViewer() {
+  const [autoPreview, setAutoPreview] = useState<AutoPreview | null>(null)
+  const [autoBusy, setAutoBusy] = useState(false)
+  const autoBusyRef = useRef(false)
+  const [exportingKmz, setExportingKmz] = useState(false)
+  const exportingKmzRef = useRef(false)
   const [cableDraft, setCableDraft] = useState<CableDraft | null>(null)
   const [fdtMode, setFdtMode] = useState<{ fdtId: string | null; newId: string; targetId: string } | null>(null)
   const fdtBusy = useRef(false)
@@ -49,6 +57,7 @@ export default function FtthViewer() {
   const commitProject = (next: AssignmentProject) => {
     projectRef.current = next
     setProject(next)
+    setAutoPreview(null)
   }
   const cancelEditing = () => setEditing(null)
   useEffect(() => {
@@ -236,7 +245,7 @@ export default function FtthViewer() {
     setCollapsed(false)
   }
   const runSimulation = async () => {
-    if (simulationBusyRef.current || importing || editing || fdtMode || cableDraft) return
+    if (autoBusyRef.current || simulationBusyRef.current || importing || editing || fdtMode || cableDraft) return
     simulationBusyRef.current = true
     setSimulating(true)
     try {
@@ -324,10 +333,28 @@ export default function FtthViewer() {
   }, [visible, selectedCandidate, selectedBox])
   const importedLineLength = useMemo(() => features.reduce((total, feature) =>
     total + (feature.geometry.type === "LineString" ? length({ type: "Feature", properties: {}, geometry: feature.geometry }, { units: "kilometers" }) : 0), 0), [features])
+  const downloadKmz = async () => {
+    if (exportingKmzRef.current || !projectRef.current.features.length || cableDraft || fdtMode || editing) return
+    exportingKmzRef.current = true
+    setExportingKmz(true)
+    let url: string | null = null
+    try {
+      const bytes = await exportProjectKmz(projectRef.current, config)
+      url = URL.createObjectURL(new Blob([bytes], { type: "application/vnd.google-earth.kmz" }))
+      const link = document.createElement("a")
+      link.href = url; link.download = "smart-ftth-proyek.kmz"
+      document.body.appendChild(link); link.click(); link.remove()
+      const downloadedUrl = url
+      setTimeout(() => URL.revokeObjectURL(downloadedUrl), 1000)
+      url = null
+      toast.success("KMZ seluruh proyek berhasil diekspor")
+    } catch (error) { toast.error(error instanceof Error ? error.message : "Ekspor KMZ gagal") }
+    finally { if (url) URL.revokeObjectURL(url); exportingKmzRef.current = false; setExportingKmz(false) }
+  }
   const exportGeoJSON = () => { const data = { type: "FeatureCollection", features: visible.map(f => ({ type: "Feature", geometry: f.geometry, properties: { id: f.id, name: f.name, category: f.category, source: f.file } })) }; const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" })); a.download = "ftth-survey.geojson"; a.click(); URL.revokeObjectURL(a.href); toast.success("GeoJSON berhasil diekspor") }
   const fitData = () => { if (!map || !features.length) return; const b = bbox({ type: "FeatureCollection", features: features.map(f => ({ type: "Feature" as const, properties: {}, geometry: f.geometry })) }); map.fitBounds([[b[1], b[0]], [b[3], b[2]]], { padding: [40, 40], maxZoom: 18 }) }
   const changeAssignment = (action: (current: AssignmentProject) => AssignmentProject, message: string) => {
-    if (simulationBusyRef.current || importingRef.current) return
+    if (autoBusyRef.current || simulationBusyRef.current || importingRef.current) return
     try {
       const next = action(projectRef.current)
       commitProject(next)
@@ -340,7 +367,7 @@ export default function FtthViewer() {
     } catch (error) { toast.error(error instanceof Error ? error.message : "Perubahan alokasi gagal") }
   }
   const startEditing = () => {
-    if (!selected || selected.category !== "Rumah" || simulating || dropLoading || importing) return
+    if (!selected || selected.category !== "Rumah" || autoBusy || simulating || autoBusy || dropLoading || importing) return
     setMeasureMode(false)
     setMeasurePoints([])
     setSelectedDropId(null)
@@ -408,6 +435,24 @@ export default function FtthViewer() {
       toast.success(`Line ${cableDraft.number} disimpan`)
     } catch (error) { toast.error(error instanceof Error ? error.message : "Gagal menyimpan line; proyek tidak diubah") }
   }
+  const generateAutomatic = async (fdtId: string, scope: string, span: number) => {
+    if (autoBusyRef.current || simulationBusyRef.current || cableDraft || fdtMode || editing || importing) return
+    autoBusyRef.current = true; setAutoBusy(true); setAutoPreview(null)
+    const snapshot = projectRef.current
+    const bounds = map?.getBounds()
+    const ids = snapshot.features.filter(f => f.category === "Tiang" && f.geometry.type === "Point" && (scope === "all" || bounds?.contains(f.coords))).map(f => f.id)
+    try { await new Promise(resolve => setTimeout(resolve, 0)); setAutoPreview(buildAutomaticNetwork(snapshot, fdtId, ids, span)) }
+    catch (error) { toast.error(error instanceof Error ? error.message : "Pencarian jaringan gagal") }
+    finally { autoBusyRef.current = false; setAutoBusy(false) }
+  }
+  const applyAutomatic = () => {
+    if (!autoPreview || autoBusyRef.current) return
+    try {
+      const next = applyAutomaticNetwork(projectRef.current, autoPreview)
+      saveAssignmentProject(window.localStorage, next, config)
+      commitProject(next); setAutoPreview(null); toast.success("Pohon distribusi otomatis disimpan; kabel manual dipertahankan")
+    } catch (error) { toast.error(error instanceof Error ? error.message : "Penyimpanan gagal; proyek tidak diubah") }
+  }
   const nearestPole = selected?.category === "Rumah" ? features.filter(f => f.category === "Tiang").map(f => ({ f, d: distance(point([selected.coords[1], selected.coords[0]]), point([f.coords[1], f.coords[0]]), { units: "meters" }) })).sort((a, b) => a.d - b.d)[0] : null
   const measureTotal = measurePoints.length > 1 ? measurePoints.slice(1).reduce((sum, p, i) => sum + distance(point([measurePoints[i][1], measurePoints[i][0]]), point([p[1], p[0]]), { units: "meters" }), 0) : 0
 
@@ -415,15 +460,20 @@ export default function FtthViewer() {
     <Toaster richColors position="top-right" />
     <header className="flex min-h-[68px] shrink-0 flex-wrap items-center justify-between gap-3 border-b bg-white px-5 py-3">
       <div className="flex items-center gap-3"><div className="flex size-9 items-center justify-center rounded-lg bg-emerald-600 text-white"><Cable /></div><div><h1 className="text-[15px] font-bold tracking-tight">FTTH Survey Viewer</h1><p className="text-[11px] text-slate-400">Smart FTTH Planner</p></div></div>
-      <div className="flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" disabled={!configReady || importing || simulating} onClick={() => { if (persistProject()) toast.success("Proyek disimpan di browser ini") }}>Simpan proyek</Button><input ref={fileRef} type="file" accept=".kml,.kmz" multiple disabled={importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft} className="hidden" onChange={e => e.target.files && importFiles(e.target.files)} /><Button size="sm" disabled={importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" /> {importing ? "Mengimpor..." : "Impor Data"}</Button><Button size="sm" variant="outline" onClick={fitData}><Maximize2 data-icon="inline-start" /> Fit ke Data</Button><Button size="sm" variant="outline" onClick={exportGeoJSON}><Download data-icon="inline-start" /> Ekspor</Button></div>
+      <div className="flex flex-wrap items-center gap-2"><Button size="sm" variant="outline" disabled={!configReady || importing || simulating} onClick={() => { if (persistProject()) toast.success("Proyek disimpan di browser ini") }}>Simpan proyek</Button><input ref={fileRef} type="file" accept=".kml,.kmz" multiple disabled={importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft} className="hidden" onChange={e => e.target.files && importFiles(e.target.files)} /><Button size="sm" disabled={importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" /> {importing ? "Mengimpor..." : "Impor Data"}</Button><Button size="sm" variant="outline" onClick={fitData}><Maximize2 data-icon="inline-start" /> Fit ke Data</Button><Button size="sm" variant="outline" onClick={exportGeoJSON}><Download data-icon="inline-start" /> GeoJSON</Button><Button size="sm" variant="outline" disabled={exportingKmz || !features.length || !configReady || importing || simulating || autoBusy || dropLoading || !!cableDraft || !!fdtMode || !!editing} onClick={downloadKmz}><Download data-icon="inline-start" />{exportingKmz ? "Mengekspor KMZ…" : "Ekspor KMZ"}</Button></div>
+      {(cableDraft || fdtMode || editing) && <p className="text-xs text-slate-600">Simpan atau batalkan editing sebelum ekspor KMZ.</p>}
     </header>
-    <SimulationActions disabled={!configReady || importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft || !features.length} dropDisabled={!configReady || !simulation || importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft}
+    <SimulationActions disabled={!configReady || importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft || !features.length} dropDisabled={!configReady || !simulation || importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft}
       simulating={simulating} dropLoading={dropLoading} maxDropLengthMeters={config.maxDropLengthMeters} stale={fatStale || candidatesStale || dropStale}
-      reason={!configReady ? "Memuat proyek…" : importing ? "Impor sedang berjalan…" : editing || fdtMode || cableDraft ? "Selesaikan atau batalkan mode pemilihan aktif." : simulating || dropLoading ? undefined : !features.length ? "Impor data survei untuk simulasi FAT. Penempatan FDT membutuhkan data tiang." : !simulation ? "Simulasikan FAT terlebih dahulu untuk merencanakan kabel drop. FDT tidak diperlukan untuk simulasi FAT." : undefined}
+      reason={!configReady ? "Memuat proyek…" : importing ? "Impor sedang berjalan…" : editing || fdtMode || cableDraft ? "Selesaikan atau batalkan mode pemilihan aktif." : simulating || autoBusy || dropLoading ? undefined : !features.length ? "Impor data survei untuk simulasi FAT. Penempatan FDT membutuhkan data tiang." : !simulation ? "Simulasikan FAT terlebih dahulu untuk merencanakan kabel drop. FDT tidak diperlukan untuk simulasi FAT." : undefined}
       onSimulateFat={runSimulation} onSimulateDrop={simulateDrops}>
-        <FdtPlacementControls targetOnLeft={!!(fdtTarget && map && map.latLngToContainerPoint(fdtTarget.coords).x < map.getSize().x / 2)} fdts={fdts} selectedId={selected?.category === "FDT" ? selected.id : undefined} disabled={!configReady || importing || simulating || dropLoading || !!fdtMode || !!cableDraft} onStart={startFdtSelection} target={fdtTarget} origin={fdtOrigin} activeId={fdtMode?.fdtId ?? null} onChooseAnother={() => setFdtMode(current => current ? { ...current, targetId: "" } : null)} onCancel={() => setFdtMode(null)} onApply={applyFdt} busy={fdtSaving} />
+        <FdtPlacementControls targetOnLeft={!!(fdtTarget && map && map.latLngToContainerPoint(fdtTarget.coords).x < map.getSize().x / 2)} fdts={fdts} selectedId={selected?.category === "FDT" ? selected.id : undefined} disabled={!configReady || importing || simulating || autoBusy || dropLoading || !!fdtMode || !!cableDraft} onStart={startFdtSelection} target={fdtTarget} origin={fdtOrigin} activeId={fdtMode?.fdtId ?? null} onChooseAnother={() => setFdtMode(current => current ? { ...current, targetId: "" } : null)} onCancel={() => setFdtMode(null)} onApply={applyFdt} busy={fdtSaving} />
     </SimulationActions>
-    <DistributionLineEditor project={project} fdt={selected?.category === "FDT" ? selected : undefined} draft={cableDraft} disabled={!configReady || importing || simulating || dropLoading || !!editing || !!fdtMode} onStart={startCable} onDraft={setCableDraft} onSave={saveCable} onCancel={() => setCableDraft(null)} />
+    <AutomaticCableControls project={project} activeId={selected?.category === "FDT" ? selected.id : undefined} disabled={!configReady || importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft} busy={autoBusy} preview={autoPreview} onChoose={index => setAutoPreview(current => {
+      const design = current?.designs?.[index]
+      return current && design ? { ...current, network: design.network } : current
+    })} onGenerate={generateAutomatic} onApply={applyAutomatic} onCancel={() => setAutoPreview(null)} />
+    <DistributionLineEditor project={project} fdt={selected?.category === "FDT" ? selected : undefined} draft={cableDraft} disabled={!configReady || importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode} onStart={startCable} onDraft={setCableDraft} onSave={saveCable} onCancel={() => setCableDraft(null)} />
 
     <div className="flex min-h-0 flex-1">
       {!collapsed && <aside inert={!!fdtMode || !!cableDraft} className="flex w-[340px] max-w-full shrink-0 flex-col border-r bg-white">
@@ -465,7 +515,7 @@ export default function FtthViewer() {
           </ControlPanelGroup>
           <ControlPanelGroup title="File" icon={<FolderOpen />} summary={`${importedFiles} file · ${features.length} fitur survei`} open={openGroup === "files"} onToggle={() => togglePanelGroup("files")}>
             <div className="space-y-3 text-xs">
-              <div className="flex gap-2"><Button size="sm" disabled={importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />{importing ? "Mengimpor..." : "Impor KML / KMZ"}</Button><Button size="sm" variant="outline" disabled={!features.length} onClick={exportGeoJSON}><Download data-icon="inline-start" />Ekspor</Button></div>
+              <div className="flex flex-wrap gap-2"><Button size="sm" disabled={importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}><Upload data-icon="inline-start" />{importing ? "Mengimpor..." : "Impor KML / KMZ"}</Button><Button size="sm" variant="outline" disabled={!features.length} onClick={exportGeoJSON}><Download data-icon="inline-start" />GeoJSON</Button><Button size="sm" variant="outline" disabled={exportingKmz || !features.length || !configReady || importing || simulating || autoBusy || dropLoading || !!cableDraft || !!fdtMode || !!editing} onClick={downloadKmz}><Download data-icon="inline-start" />{exportingKmz ? "Mengekspor KMZ…" : "Ekspor KMZ"}</Button></div>
               <div className="grid grid-cols-2 gap-3 rounded-md border bg-slate-50 p-3">
                 <div><p className="text-[10px] text-slate-400">Total fitur</p><b>{features.length}</b></div>
                 <div><p className="text-[10px] text-slate-400">Panjang garis impor</p><b>{importedLineLength.toLocaleString("id-ID", { maximumFractionDigits: 2 })} km</b></div>
@@ -489,7 +539,7 @@ export default function FtthViewer() {
             </div>
           </ControlPanelGroup>
           <ControlPanelGroup title="Konfigurasi" icon={<Settings2 />} summary={`Maksimal panjang drop ${config.maxDropLengthMeters} m`} open={openGroup === "config"} onToggle={() => togglePanelGroup("config")}>
-            <PlanningSettings config={config} disabled={!configReady || simulating || dropLoading || importing || !!editing || !!fdtMode || !!cableDraft} onApply={applyConfig} />
+            <PlanningSettings config={config} disabled={!configReady || simulating || autoBusy || dropLoading || importing || !!editing || !!fdtMode || !!cableDraft} onApply={applyConfig} />
           </ControlPanelGroup>
           <ControlPanelGroup title="Alat Bantu" icon={<Ruler />} summary="Pengukuran jarak dan buffer" open={openGroup === "tools"} onToggle={() => togglePanelGroup("tools")}>
             <div className="space-y-3 text-xs text-slate-600">
@@ -499,7 +549,7 @@ export default function FtthViewer() {
           </ControlPanelGroup>
         </div>
       </aside>}
-      <main className="relative min-w-0 flex-1">{fdtMode && <div role="status" className="absolute left-16 top-16 z-[600] max-w-[calc(100%-5rem)] rounded-lg border bg-white p-3 text-xs shadow"><p className="font-semibold">{fdtMode.fdtId ? "Pilih tiang tujuan untuk memindahkan FDT" : "Pilih tiang untuk menempatkan FDT"}</p>{!fdtPoles.length && <p>Tambahkan atau impor data tiang terlebih dahulu</p>}<p>Lingkaran putus-putus: lokasi asal · lingkaran tebal: kandidat. Klik atau tekan Enter pada tiang.</p><Button size="sm" variant="outline" className="mt-2" onClick={() => setFdtMode(null)}>Batal</Button></div>}<MapView distributionProject={project} cableDraft={cableDraft} selectedFeatureId={selected?.id} fdtSelection={cableDraft ? { cableMode: true, poles: fdtPoles, originId: mountingPole(project, project.features.find(f => f.id === cableDraft.fdtId)!), targetId: cableDraft.poleIds.at(-1) ?? "", onSelect: appendCablePole } : fdtMode ? { poles: fdtPoles, originId: fdtOrigin, targetId: fdtMode.targetId, onSelect: chooseFdtPole } : undefined} fitFeatures={features.filter(f => f.category !== "FDT")} previewRoute={assignmentPreview?.route ?? null} editingHouseId={editing?.houseId} showServiceLinks={showDropRoutes} markerScale={markerScale} features={mapFeatures} candidates={!simulation || showOtherCandidates ? candidates ?? [] : []} simulation={simulation} review={review} selectedCandidate={selectedCandidate} onSelectCandidate={candidate => selectCandidate(candidate, "map")} onSelect={selectFeature} showLabels={showLabels} onReady={setMap} dropPlan={showDropRoutes ? dropPlan : null} showDropLabels={showDropLabels} selectedDropRouteId={selectedDrop?.id} selectedHouseId={selected?.category === "Rumah" ? selected.id : undefined} onSelectDropRoute={selectDropRoute} />{!fdtMode && !features.length && <div className="absolute left-1/2 top-1/2 z-[500] w-72 -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-white p-5 text-center shadow-lg"><FileUp className="mx-auto mb-2 size-7 text-emerald-600" /><p className="text-sm font-semibold">Belum ada data survei</p><p className="mt-1 text-xs text-slate-500">Impor file KML atau KMZ untuk menampilkan rumah, tiang, dan jalur kabel.</p><Button className="mt-3" size="sm" disabled={importing || simulating || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}>{importing ? "Mengimpor..." : "Impor Data"}</Button></div>}<div className="absolute left-4 top-4 z-[500] flex flex-col gap-1"><Button size="icon" variant="secondary" onClick={() => map?.zoomIn()} aria-label="Perbesar">+</Button><Button size="icon" variant="secondary" onClick={() => map?.zoomOut()} aria-label="Perkecil">−</Button></div>{collapsed && <Button className="absolute left-4 top-4 z-[500]" variant="secondary" size="icon" onClick={() => setCollapsed(false)} aria-label="Buka sidebar"><ChevronRight /></Button>}<div className="absolute right-4 top-4 z-[500] flex gap-2"><Button size="sm" variant="secondary" disabled={!!editing || !!fdtMode || !!cableDraft} onClick={() => { setMeasureMode(true); toast.info("Klik beberapa titik pada peta untuk mengukur") }}><Ruler data-icon="inline-start" /> Ukur Jarak</Button><Button size="sm" variant="secondary" onClick={fitData}><Crosshair data-icon="inline-start" /> Fit</Button></div>{!fdtMode && !cableDraft && selected && <section className="absolute bottom-4 right-4 z-[500] max-h-[calc(100%_-_5rem)] w-[340px] max-w-[calc(100%_-_2rem)] overflow-y-auto rounded-xl border bg-white p-4 shadow-xl"><div className="flex items-start justify-between"><div><Badge style={{ backgroundColor: colors[selected.category], color: "white" }}>{selected.category}</Badge><h2 className="mt-2 text-sm font-bold">{selected.name}</h2><p className="mt-1 font-mono text-[10px] text-slate-400">ID: {selected.id}</p></div><Button variant="ghost" size="icon" aria-label="Tutup detail objek" onClick={() => { cancelEditing(); setSelected(null) }}><X /></Button></div><Separator className="my-3" /><div className="flex flex-col gap-2 text-xs"><div className="flex justify-between"><span className="text-slate-400">Koordinat</span><span className="font-mono">{selected.coords[0].toFixed(6)}, {selected.coords[1].toFixed(6)} <button onClick={() => navigator.clipboard.writeText(`${selected.coords[0]}, ${selected.coords[1]}`)}><Copy className="inline size-3" /></button></span></div><div className="flex justify-between"><span className="text-slate-400">Sumber file</span><span>{selected.file}</span></div>{nearestPole && <div className="rounded-md bg-emerald-50 p-2 text-emerald-700">Tiang terdekat: <b>{nearestPole.f.name}</b><br />Jarak garis lurus: {nearestPole.d.toFixed(1)} m</div>}</div>{selected.category === "FDT" && <div className="mt-3 space-y-2 border-t pt-3 text-xs"><p>Tiang: {mountingPole(project, selected) ?? "Belum tercatat"}</p>{project.distributionStaleFdtIds?.includes(selected.id) && <p className="text-amber-800">Distribusi perlu diperiksa. Gunakan Buat/Edit Line pada toolbar untuk menggambar jalur manual.</p>}<p className="text-slate-600">Gunakan Sumber Distribusi pada toolbar untuk memindahkan FDT ini.</p></div>}{selected.category === "Rumah" && <HouseAssignmentEditor key={selected.id} house={selected} project={project} config={config} busy={!configReady || importing || simulating || dropLoading} editing={editing?.houseId === selected.id} targetId={editing?.targetId ?? ""} deviceChoice={editing?.deviceChoice ?? false} stagedApproval={editing?.approveTarget ?? false} preview={assignmentPreview} onStart={startEditing} onCancel={cancelEditing} onTarget={targetId => setEditing(current => current ? { ...current, targetId, deviceChoice: false, approveTarget: false } : null)} onDetach={() => changeAssignment(current => detachHouse(current, selected.id, config), "Rumah dilepas; port dikembalikan")} onApply={acceptEstimate => { if (editing) changeAssignment(current => assignHouse(editing.approveTarget ? approveFat(current, editing.targetId) : current, editing.houseId, editing.targetId, config, acceptEstimate), "Alokasi manual diterapkan") }} onAutomatic={() => changeAssignment(current => releaseManualDecision(current, selected.id), "Penguncian dilepas; rumah dikelola otomatis pada generate berikutnya")} onApprove={fatId => setEditing(current => current?.targetId === fatId ? { ...current, approveTarget: true } : current)} />}</section>}</main>
+      <main className="relative min-w-0 flex-1">{fdtMode && <div role="status" className="absolute left-16 top-16 z-[600] max-w-[calc(100%-5rem)] rounded-lg border bg-white p-3 text-xs shadow"><p className="font-semibold">{fdtMode.fdtId ? "Pilih tiang tujuan untuk memindahkan FDT" : "Pilih tiang untuk menempatkan FDT"}</p>{!fdtPoles.length && <p>Tambahkan atau impor data tiang terlebih dahulu</p>}<p>Lingkaran putus-putus: lokasi asal · lingkaran tebal: kandidat. Klik atau tekan Enter pada tiang.</p><Button size="sm" variant="outline" className="mt-2" onClick={() => setFdtMode(null)}>Batal</Button></div>}<MapView autoPreview={autoPreview} distributionProject={project} cableDraft={cableDraft} selectedFeatureId={selected?.id} fdtSelection={cableDraft ? { cableMode: true, poles: fdtPoles, originId: mountingPole(project, project.features.find(f => f.id === cableDraft.fdtId)!), targetId: cableDraft.poleIds.at(-1) ?? "", onSelect: appendCablePole } : fdtMode ? { poles: fdtPoles, originId: fdtOrigin, targetId: fdtMode.targetId, onSelect: chooseFdtPole } : undefined} fitFeatures={features.filter(f => f.category !== "FDT")} previewRoute={assignmentPreview?.route ?? null} editingHouseId={editing?.houseId} showServiceLinks={showDropRoutes} markerScale={markerScale} features={mapFeatures} candidates={!simulation || showOtherCandidates ? candidates ?? [] : []} simulation={simulation} review={review} selectedCandidate={selectedCandidate} onSelectCandidate={candidate => selectCandidate(candidate, "map")} onSelect={selectFeature} showLabels={showLabels} onReady={setMap} dropPlan={showDropRoutes ? dropPlan : null} showDropLabels={showDropLabels} selectedDropRouteId={selectedDrop?.id} selectedHouseId={selected?.category === "Rumah" ? selected.id : undefined} onSelectDropRoute={selectDropRoute} />{!fdtMode && !features.length && <div className="absolute left-1/2 top-1/2 z-[500] w-72 -translate-x-1/2 -translate-y-1/2 rounded-xl border bg-white p-5 text-center shadow-lg"><FileUp className="mx-auto mb-2 size-7 text-emerald-600" /><p className="text-sm font-semibold">Belum ada data survei</p><p className="mt-1 text-xs text-slate-500">Impor file KML atau KMZ untuk menampilkan rumah, tiang, dan jalur kabel.</p><Button className="mt-3" size="sm" disabled={importing || simulating || autoBusy || dropLoading || !!editing || !!fdtMode || !!cableDraft} onClick={() => fileRef.current?.click()}>{importing ? "Mengimpor..." : "Impor Data"}</Button></div>}<div className="absolute left-4 top-4 z-[500] flex flex-col gap-1"><Button size="icon" variant="secondary" onClick={() => map?.zoomIn()} aria-label="Perbesar">+</Button><Button size="icon" variant="secondary" onClick={() => map?.zoomOut()} aria-label="Perkecil">−</Button></div>{collapsed && <Button className="absolute left-4 top-4 z-[500]" variant="secondary" size="icon" onClick={() => setCollapsed(false)} aria-label="Buka sidebar"><ChevronRight /></Button>}<div className="absolute right-4 top-4 z-[500] flex gap-2"><Button size="sm" variant="secondary" disabled={!!editing || !!fdtMode || !!cableDraft} onClick={() => { setMeasureMode(true); toast.info("Klik beberapa titik pada peta untuk mengukur") }}><Ruler data-icon="inline-start" /> Ukur Jarak</Button><Button size="sm" variant="secondary" onClick={fitData}><Crosshair data-icon="inline-start" /> Fit</Button></div>{!autoPreview && !fdtMode && !cableDraft && selected && <section className="absolute bottom-4 right-4 z-[500] max-h-[calc(100%_-_5rem)] w-[340px] max-w-[calc(100%_-_2rem)] overflow-y-auto rounded-xl border bg-white p-4 shadow-xl"><div className="flex items-start justify-between"><div><Badge style={{ backgroundColor: colors[selected.category], color: "white" }}>{selected.category}</Badge><h2 className="mt-2 text-sm font-bold">{selected.name}</h2><p className="mt-1 font-mono text-[10px] text-slate-400">ID: {selected.id}</p></div><Button variant="ghost" size="icon" aria-label="Tutup detail objek" onClick={() => { cancelEditing(); setSelected(null) }}><X /></Button></div><Separator className="my-3" /><div className="flex flex-col gap-2 text-xs"><div className="flex justify-between"><span className="text-slate-400">Koordinat</span><span className="font-mono">{selected.coords[0].toFixed(6)}, {selected.coords[1].toFixed(6)} <button onClick={() => navigator.clipboard.writeText(`${selected.coords[0]}, ${selected.coords[1]}`)}><Copy className="inline size-3" /></button></span></div><div className="flex justify-between"><span className="text-slate-400">Sumber file</span><span>{selected.file}</span></div>{nearestPole && <div className="rounded-md bg-emerald-50 p-2 text-emerald-700">Tiang terdekat: <b>{nearestPole.f.name}</b><br />Jarak garis lurus: {nearestPole.d.toFixed(1)} m</div>}</div>{selected.category === "FDT" && <div className="mt-3 space-y-2 border-t pt-3 text-xs"><p>Tiang: {mountingPole(project, selected) ?? "Belum tercatat"}</p>{project.distributionStaleFdtIds?.includes(selected.id) && <p className="text-amber-800">Distribusi perlu diperiksa. Gunakan Buat/Edit Line pada toolbar untuk menggambar jalur manual.</p>}<p className="text-slate-600">Gunakan Sumber Distribusi pada toolbar untuk memindahkan FDT ini.</p></div>}{selected.category === "Rumah" && <HouseAssignmentEditor key={selected.id} house={selected} project={project} config={config} busy={!configReady || importing || simulating || autoBusy || dropLoading} editing={editing?.houseId === selected.id} targetId={editing?.targetId ?? ""} deviceChoice={editing?.deviceChoice ?? false} stagedApproval={editing?.approveTarget ?? false} preview={assignmentPreview} onStart={startEditing} onCancel={cancelEditing} onTarget={targetId => setEditing(current => current ? { ...current, targetId, deviceChoice: false, approveTarget: false } : null)} onDetach={() => changeAssignment(current => detachHouse(current, selected.id, config), "Rumah dilepas; port dikembalikan")} onApply={acceptEstimate => { if (editing) changeAssignment(current => assignHouse(editing.approveTarget ? approveFat(current, editing.targetId) : current, editing.houseId, editing.targetId, config, acceptEstimate), "Alokasi manual diterapkan") }} onAutomatic={() => changeAssignment(current => releaseManualDecision(current, selected.id), "Penguncian dilepas; rumah dikelola otomatis pada generate berikutnya")} onApprove={fatId => setEditing(current => current?.targetId === fatId ? { ...current, approveTarget: true } : current)} />}</section>}</main>
     </div>
     {showIconSettings && <MapAppearanceSettings scale={markerScale} onChange={changeMarkerScale} onClose={closeIconSettings} />}
     <footer className="flex h-7 shrink-0 items-center justify-between border-t bg-white px-4 text-[10px] text-slate-400">

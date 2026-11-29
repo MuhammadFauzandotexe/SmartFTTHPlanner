@@ -1,3 +1,4 @@
+import type { AutomaticNetwork } from "./automatic-cables"
 import type { DistributionLine } from "./distribution-lines"
 import { distance } from "@turf/turf"
 import { FAT_CAPACITY, FAT_MAX_SPLITTERS, FAT_SPLITTER_PORTS, findFatCandidates, type PotentialHouse } from "./fat-candidates"
@@ -16,6 +17,7 @@ export type AssignmentProject = {
   approvedFatIds: string[]
   candidateLimit: number | null
   simulationLimit: number | null
+  automaticNetworks?: AutomaticNetwork[]
   distributionLines?: DistributionLine[]
   distributionStaleFdtIds?: string[]
   revision: number
