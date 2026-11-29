@@ -1,3 +1,4 @@
+import type { DistributionLine } from "./distribution-lines"
 import { distance } from "@turf/turf"
 import { FAT_CAPACITY, FAT_MAX_SPLITTERS, FAT_SPLITTER_PORTS, findFatCandidates, type PotentialHouse } from "./fat-candidates"
 import { simulateFatPlacement, type FatSimulation, type SelectedFat } from "./fat-simulation"
@@ -15,6 +16,7 @@ export type AssignmentProject = {
   approvedFatIds: string[]
   candidateLimit: number | null
   simulationLimit: number | null
+  distributionLines?: DistributionLine[]
   distributionStaleFdtIds?: string[]
   revision: number
 }

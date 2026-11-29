@@ -8,6 +8,9 @@ import type { FatCandidate } from "@/lib/fat-candidates"
 import type { FatSimulation } from "@/lib/fat-simulation"
 import type { DropPlan, DropRoute } from "@/lib/drop-plan"
 import { dropDistanceLabel, type SimulationReview } from "@/lib/simulation-review"
+import DistributionLinesLayer from "@/components/distribution-lines-layer"
+import type { AssignmentProject } from "@/lib/manual-assignments"
+import type { CableDraft } from "@/lib/distribution-lines"
 import FdtPoleLayer from "@/components/fdt-pole-layer"
 import SurveyPointMarker from "@/components/survey-point-marker"
 import DropRoutesLayer from "@/components/drop-routes-layer"
@@ -15,10 +18,12 @@ import type { FeatureCollection } from "geojson"
 import "leaflet/dist/leaflet.css"
 
 type MapViewProps = {
-  fdtSelection?: { poles: FeatureItem[]; originId: string | null; targetId: string; onSelect: (id: string) => void }
+  fdtSelection?: { cableMode?: boolean; poles: FeatureItem[]; originId: string | null; targetId: string; onSelect: (id: string) => void }
   previewRoute?: DropRoute | null
   editingHouseId?: string
   showServiceLinks?: boolean
+  distributionProject?: AssignmentProject
+  cableDraft?: CableDraft | null
   selectedFeatureId?: string
   fitFeatures?: FeatureItem[]
   features: FeatureItem[]
@@ -65,7 +70,7 @@ function MapInitializer({ onReady, features }: { onReady?: (map: L.Map) => void;
 
 const colors: Record<string, string> = { Tiang: "#20a36a", Rumah: "#3b82f6", FAT: "#f59e0b", FDT: "#8b5cf6", "Jalur kabel": "#ef5b5b", "Belum dikategorikan": "#94a3b8" }
 
-export default function MapView({ selectedFeatureId, fdtSelection, previewRoute, editingHouseId, showServiceLinks = true, fitFeatures, features, onSelect, onReady, showLabels, markerScale = 1, candidates = [], simulation, review, selectedCandidate, onSelectCandidate, dropPlan, showDropLabels = false, selectedDropRouteId, selectedHouseId, onSelectDropRoute }: MapViewProps) {
+export default function MapView({ distributionProject, cableDraft, selectedFeatureId, fdtSelection, previewRoute, editingHouseId, showServiceLinks = true, fitFeatures, features, onSelect, onReady, showLabels, markerScale = 1, candidates = [], simulation, review, selectedCandidate, onSelectCandidate, dropPlan, showDropLabels = false, selectedDropRouteId, selectedHouseId, onSelectDropRoute }: MapViewProps) {
   const chosenBox = simulation?.boxes.find(box => box.candidate.id === selectedCandidate?.id)
   const focusFatId = chosenBox?.candidate.id
   const visibleIds = new Set(features.map(feature => feature.id))
@@ -96,6 +101,7 @@ export default function MapView({ selectedFeatureId, fdtSelection, previewRoute,
       </LayersControl.BaseLayer>
     </LayersControl>
     <MapInitializer onReady={onReady} features={fitFeatures ?? features} />
+    {distributionProject && (!fdtSelection || cableDraft) && <DistributionLinesLayer project={distributionProject} draft={cableDraft ?? null} />}
     {fdtSelection ? <FdtPoleLayer {...fdtSelection} /> : <>
     <Pane name="survey-point-markers" style={{ zIndex: 430 }} />
     {dropPlan && <DropRoutesLayer drops={visibleDrops} showLabels={showDropLabels} markerScale={markerScale} selectedFatId={focusFatId} selectedHouseId={selectedHouseId} selectedRouteId={selectedDropRouteId} onSelect={onSelectDropRoute} />}

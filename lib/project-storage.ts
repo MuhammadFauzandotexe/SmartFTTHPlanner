@@ -1,3 +1,4 @@
+import { parseDistributionLines } from "./distribution-lines"
 import { distance } from "@turf/turf"
 import { FAT_CAPACITY, FAT_MAX_SPLITTERS, FAT_SPLITTER_PORTS, findFatCandidates, type FatCandidate } from "./fat-candidates"
 import { emptyAssignmentProject, summarizeAssignments, type AssignmentProject, type ManualDecision } from "./manual-assignments"
@@ -21,7 +22,7 @@ function isFeature(value: unknown): value is FeatureItem {
 export function saveAssignmentProject(storage: Pick<Storage, "setItem">, project: AssignmentProject, config: PlanningConfig): void {
   if (!isValidDropLength(config.maxDropLengthMeters)) throw new Error("Batas drop tidak valid")
   const snapshot = {
-    version: 1, distributionStaleFdtIds: project.distributionStaleFdtIds ?? [], features: project.features, config, candidateLimit: project.candidateLimit, simulationLimit: project.simulationLimit,
+    version: 1, distributionLines: project.distributionLines ?? [], distributionStaleFdtIds: project.distributionStaleFdtIds ?? [], features: project.features, config, candidateLimit: project.candidateLimit, simulationLimit: project.simulationLimit,
     searched: project.candidates !== null, decisions: project.decisions, approvedFatIds: project.approvedFatIds,
     boxes: project.simulation?.boxes.map(box => ({ id: box.candidate.id, poleId: box.candidate.pole.id, splitters: box.splitters.map(s => ({ id: s.id, number: s.number, houseIds: s.houses.map(item => item.house.id) })) })) ?? null,
     localSearchComplete: project.simulation?.localSearchComplete ?? true,
@@ -96,5 +97,5 @@ export function loadAssignmentProject(storage: Pick<Storage, "getItem">): { proj
     })
     plan = { maxDropLengthMeters: data.plan.maxDropLengthMeters, hasSupportData: features.some(f => f.dropSupport === true), routes, verifiedLengthMeters: routes.filter(r => r.status === "valid").reduce((sum, r) => sum + (r.lengthMeters ?? 0), 0), estimatedLengthMeters: routes.filter(r => r.status === "estimate").reduce((sum, r) => sum + (r.lengthMeters ?? 0), 0), problemCount: routes.filter(r => r.status === "problem").length }
   }
-  return { project: { ...emptyAssignmentProject(), features, simulation, plan, distributionStaleFdtIds: Array.isArray(data.distributionStaleFdtIds) ? data.distributionStaleFdtIds.filter((id): id is string => typeof id === "string" && features.some(f => f.id === id && f.category === "FDT")) : [], candidates: data.searched ? [...new Map([...candidates, ...boxes.map(box => box.candidate)].map(c => [c.id, c])).values()] : null, decisions, approvedFatIds: [...new Set(data.approvedFatIds as string[])], candidateLimit: isValidDropLength(data.candidateLimit) ? data.candidateLimit : null, simulationLimit: isValidDropLength(data.simulationLimit) ? data.simulationLimit : null }, config }
+  return { project: { ...emptyAssignmentProject(), features, simulation, plan, distributionLines: parseDistributionLines(data.distributionLines, { ...emptyAssignmentProject(), features }), distributionStaleFdtIds: Array.isArray(data.distributionStaleFdtIds) ? data.distributionStaleFdtIds.filter((id): id is string => typeof id === "string" && features.some(f => f.id === id && f.category === "FDT")) : [], candidates: data.searched ? [...new Map([...candidates, ...boxes.map(box => box.candidate)].map(c => [c.id, c])).values()] : null, decisions, approvedFatIds: [...new Set(data.approvedFatIds as string[])], candidateLimit: isValidDropLength(data.candidateLimit) ? data.candidateLimit : null, simulationLimit: isValidDropLength(data.simulationLimit) ? data.simulationLimit : null }, config }
 }
