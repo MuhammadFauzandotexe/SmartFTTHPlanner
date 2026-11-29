@@ -10,8 +10,9 @@ lama dan mengganti line tersebut saat disimpan, tanpa menambah duplikat.
 Turf menghitung jarak geodesik setiap ruas FDT–tiang dan tiang–tiang dalam meter.
 Total line adalah penjumlahan ruas berurutan, bukan jarak FDT ke endpoint saja.
 Line 1 biru dan Line 2 jingga; label juga menyebut nomor line agar tidak hanya
-mengandalkan warna. Draft menampilkan semua label ruas; jalur tersimpan menampilkan
-label total pada ruas terakhir dan detail ruas lain melalui hover. Ringkasan kedua
+mengandalkan warna. Label ruas hanya tampil saat hover, termasuk ketika menggambar, agar peta tidak
+tertutup. Total dan panjang ruas terakhir tersedia pada toolbar. Rincian ruas
+dapat dibuka melalui ringkasan yang dapat dilipat. Ringkasan kedua
 line tersedia saat FDT dipilih.
 
 Ini adalah estimasi jalur manual antar titik survei, belum termasuk cadangan kabel,
